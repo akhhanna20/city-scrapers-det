@@ -397,8 +397,9 @@ def calendar_browser(titles, *evaluate_results):
     """A Firefox stand-in whose calendar page has these titles as Cloudflare's
     check runs, and returns these results from each fetch_pages_js call"""
     page = MagicMock()
-    page.goto = AsyncMock()
+    page.goto = AsyncMock(return_value=MagicMock(status=403))
     page.title = AsyncMock(side_effect=titles)
+    page.context.cookies = AsyncMock(return_value=[{"name": "__cf_bm"}])
     page.wait_for_timeout = AsyncMock()
     page.evaluate = AsyncMock(side_effect=list(evaluate_results))
     browser = MagicMock()
@@ -406,7 +407,8 @@ def calendar_browser(titles, *evaluate_results):
     return browser, page
 
 
-def test_calendar_in_firefox():
+def test_calendar_in_firefox(caplog):
+    caplog.set_level("INFO")
     calendar_spider = DetBoardOfEducationSpider()
     with freeze_time("2026-12-02"):
         months = list(calendar_spider._month_urls())
@@ -417,18 +419,34 @@ def test_calendar_in_firefox():
     ]
     event_results = [fetched(detail_response)] * 4
     browser, page = calendar_browser(
-        # Cloudflare's check, the page reloading, then the calendar
-        ["Just a moment...", PlaywrightError("reloading"), "Calendar | DPSCD"],
+        [
+            # The calendar page: Cloudflare's check, the page reloading, then the
+            # calendar, and its title read again for the log
+            "Just a moment...",
+            PlaywrightError("reloading"),
+            "Calendar | DPSCD",
+            "Calendar | DPSCD",
+            # The first month's data URL: no check, and no title
+            "",
+            "",
+        ],
         month_results,
         event_results,
     )
+    page.context.cookies.return_value = [{"name": "__cf_bm"}, {"name": "cf_clearance"}]
     with freeze_time("2026-12-02"):
         results = asyncio.run(calendar_spider._fetch_calendar(browser))
 
-    page.goto.assert_awaited_once_with(
-        calendar_spider.calendar_url, timeout=calendar_spider.calendar_timeout_ms
-    )
+    # The calendar page, then the first month opened directly
+    assert [c.args[0] for c in page.goto.await_args_list] == [
+        calendar_spider.calendar_url,
+        months[0][0],
+    ]
     assert page.wait_for_timeout.await_count == 2
+    assert (
+        f"Firefox opened {calendar_spider.calendar_url}: first status 403, "
+        "title 'Calendar | DPSCD', cf_clearance set, cookies __cf_bm, cf_clearance"
+    ) in caplog.text
     month_call, event_call = page.evaluate.await_args_list
     assert month_call.args[1]["urls"] == [url for url, _ in months]
     assert month_call.args[1]["headers"] == {"X-Requested-With": "XMLHttpRequest"}
@@ -439,13 +457,35 @@ def test_calendar_in_firefox():
 
 
 def test_calendar_challenge_not_passed(caplog):
+    caplog.set_level("INFO")
     calendar_spider = DetBoardOfEducationSpider()
     browser, page = calendar_browser(None)
     page.title = AsyncMock(return_value="Just a moment...")
     assert asyncio.run(calendar_spider._fetch_calendar(browser)) is None
     assert page.wait_for_timeout.await_count == calendar_spider.challenge_wait_seconds
     page.evaluate.assert_not_awaited()
+    # Stops at the calendar page, without opening the month
+    page.goto.assert_awaited_once()
     assert "Cloudflare's check didn't pass in Firefox" in caplog.text
+    assert "title 'Just a moment...', cf_clearance not set, cookies __cf_bm" in (
+        caplog.text
+    )
+
+
+def test_month_challenge_not_passed(caplog):
+    # The calendar page loads, but the month's data URL stays on the check, as
+    # on the runner
+    calendar_spider = DetBoardOfEducationSpider()
+    browser, page = calendar_browser(
+        ["Calendar | DPSCD", "Calendar | DPSCD"]
+        + ["Just a moment..."] * (calendar_spider.challenge_wait_seconds + 1)
+    )
+    with freeze_time("2026-12-02"):
+        month_url = next(calendar_spider._month_urls())[0]
+        assert asyncio.run(calendar_spider._fetch_calendar(browser)) is None
+    assert page.goto.await_count == 2
+    page.evaluate.assert_not_awaited()
+    assert f"didn't pass in Firefox within 30 seconds: {month_url}" in caplog.text
 
 
 def test_calendar_page_failure(caplog):

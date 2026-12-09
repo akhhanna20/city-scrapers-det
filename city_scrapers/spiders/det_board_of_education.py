@@ -271,20 +271,29 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
         """Each board event's details call, as [({url, status, text}, source)],
         after reading every month for its board events. None if the calendar
         page couldn't be opened or Cloudflare's check didn't pass."""
+        months = list(self._month_urls())
         try:
             page = await browser.new_page()
-            await page.goto(self.calendar_url, timeout=self.calendar_timeout_ms)
-            if not await self._pass_challenge(page):
-                self.logger.warning(
-                    "Cloudflare's check didn't pass in Firefox within %s seconds",
-                    self.challenge_wait_seconds,
-                )
-                return None
+            # The calendar page, then the first month's data URL opened directly.
+            # Cloudflare checks the data URLs too, and its check can only be
+            # solved by a page the browser opens, not by fetch() calls. The
+            # clearance cookie it then sets covers the fetch() calls below.
+            for url in [self.calendar_url, months[0][0]]:
+                response = await page.goto(url, timeout=self.calendar_timeout_ms)
+                passed = await self._pass_challenge(page)
+                await self._log_browser_state(page, url, response)
+                if not passed:
+                    self.logger.warning(
+                        "Cloudflare's check didn't pass in Firefox within %s "
+                        "seconds: %s",
+                        self.challenge_wait_seconds,
+                        url,
+                    )
+                    return None
         except PlaywrightError as e:
             self.logger.warning("Couldn't load the calendar in Firefox: %s", e)
             return None
 
-        months = list(self._month_urls())
         month_results = await self._fetch_pages(page, [url for url, _ in months])
         events = []
         seen = set()
@@ -313,6 +322,25 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
                 pass
             await page.wait_for_timeout(1000)
         return False
+
+    async def _log_browser_state(self, page, url, response):
+        """Log what Firefox got for a page it opened: the first response's status
+        (403 if Cloudflare's check was shown), the title after waiting for the
+        check, and whether Cloudflare set its cf_clearance cookie"""
+        try:
+            title = await page.title()
+        except PlaywrightError as e:
+            title = f"<unreadable: {e}>"
+        cookies = [cookie["name"] for cookie in await page.context.cookies()]
+        self.logger.info(
+            "Firefox opened %s: first status %s, title %r, cf_clearance %s, "
+            "cookies %s",
+            url,
+            response.status if response else None,
+            title,
+            "set" if "cf_clearance" in cookies else "not set",
+            ", ".join(cookies) or "none",
+        )
 
     async def _fetch_pages(self, page, urls):
         """Each URL's call made from inside the page, as {url, status, text}"""

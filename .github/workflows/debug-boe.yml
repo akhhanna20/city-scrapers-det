@@ -40,7 +40,7 @@ jobs:
         run: |
           export PYTHONPATH=$(pwd)
           pipenv run scrapy crawl det_board_of_education -O boe.json -s LOG_FILE=boe.log || true
-          grep -E "WARNING|ERROR|response_status_count|item_scraped_count|finish_reason" boe.log | head -100
+          grep -E "Firefox opened|WARNING|ERROR|response_status_count|item_scraped_count|finish_reason" boe.log | head -100
 
       - name: Upload log and output
         if: always()
