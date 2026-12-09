@@ -1,14 +1,24 @@
 import asyncio
 from datetime import datetime
 from os.path import dirname, join
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest  # noqa
 from city_scrapers_core.constants import BOARD, FORUM, PASSED, TENTATIVE
+from city_scrapers_core.items import Meeting
 from freezegun import freeze_time
-from scrapy.http import HtmlResponse
+from playwright.async_api import Error as PlaywrightError
+from scrapy import Request, signals
+from scrapy.http import HtmlResponse, Response
+from scrapy.spidermiddlewares.httperror import HttpError
+from scrapy.utils.test import get_crawler
+from twisted.internet.error import TimeoutError
+from twisted.python.failure import Failure
 
-from city_scrapers.spiders.det_board_of_education import DetBoardOfEducationSpider
+from city_scrapers.spiders.det_board_of_education import (
+    DetBoardOfEducationSourceError,
+    DetBoardOfEducationSpider,
+)
 
 spider = DetBoardOfEducationSpider()
 element_url = "https://www.detroitk12.org/fs/elements/87542"
@@ -32,12 +42,15 @@ with open(
     ]
 
 
-def load_boarddocs(spider, results):
-    """Run the load_boarddocs callback with these browser results"""
+def load_with_browser(spider, boarddocs, calendar=None):
+    """Run the load_with_browser callback with these results from Firefox. No
+    calendar results means Firefox couldn't open the calendar."""
 
     async def collect():
-        with patch.object(spider, "_fetch_boarddocs", AsyncMock(return_value=results)):
-            return [request async for request in spider.load_boarddocs(None)]
+        with patch.object(
+            spider, "_run_browser", AsyncMock(return_value=(boarddocs, calendar))
+        ):
+            return [output async for output in spider.load_with_browser(None)]
 
     return asyncio.run(collect())
 
@@ -56,18 +69,20 @@ location_detail_response = file_response(
 
 with freeze_time("2026-12-02"):
     start_requests = list(spider.start_requests())
-    # Loading BoardDocs in the browser is followed by the calendar requests
-    calendar_requests = load_boarddocs(spider, boarddocs_results)
+    # Without the calendar from Firefox, BoardDocs is followed by Scrapy's calendar
+    # requests
+    calendar_requests = load_with_browser(spider, boarddocs_results)
     detail_requests = list(spider.parse(calendar_response, source=source))
     item = next(spider.parse_detail(detail_response, source=source))
     location_item = next(spider.parse_detail(location_detail_response, source=source))
 
 
 def test_start_requests():
-    # BoardDocs is loaded first, by the load_boarddocs callback
+    # BoardDocs and the calendar are loaded in Firefox, by the load_with_browser
+    # callback
     assert len(start_requests) == 1
     assert start_requests[0].url == "data:,"
-    assert start_requests[0].callback == spider.load_boarddocs
+    assert start_requests[0].callback == spider.load_with_browser
 
 
 def test_boarddocs_meetings():
@@ -99,20 +114,28 @@ def test_calendar_loads_without_boarddocs():
     # Firefox or the public page failing returns no results
     no_boarddocs_spider = DetBoardOfEducationSpider()
     with freeze_time("2026-12-02"):
-        requests = load_boarddocs(no_boarddocs_spider, [])
+        requests = load_with_browser(no_boarddocs_spider, [])
     assert len(requests) == len(calendar_requests)
     assert no_boarddocs_spider.boarddocs_meetings == {}
 
 
-def test_boarddocs_browser_failure_is_reported(caplog):
-    from playwright.async_api import Error as PlaywrightError
-
+def test_browser_failure_is_reported(caplog):
+    # Without Firefox there's nothing from BoardDocs, and Scrapy requests the
+    # calendar
     failing_spider = DetBoardOfEducationSpider()
     with patch(
         "city_scrapers.spiders.det_board_of_education.async_playwright",
         side_effect=PlaywrightError("Executable doesn't exist"),
     ):
-        results = asyncio.run(failing_spider._fetch_boarddocs())
+        results = asyncio.run(failing_spider._run_browser())
+    assert results == ([], None)
+    assert "Couldn't start Firefox" in caplog.text
+
+
+def test_boarddocs_page_failure_is_reported(caplog):
+    browser = MagicMock()
+    browser.new_page = AsyncMock(side_effect=PlaywrightError("Timeout"))
+    results = asyncio.run(DetBoardOfEducationSpider()._fetch_boarddocs(browser))
     assert results == []
     assert "Couldn't load BoardDocs in Firefox" in caplog.text
 
@@ -357,3 +380,230 @@ def test_changed_detail_page_is_reported(caplog):
     response = HtmlResponse(url=element_url, body=b"<html></html>", encoding="utf-8")
     assert list(spider.parse_detail(response)) == []
     assert "No meeting title or start found" in caplog.text
+
+
+# The calendar in Firefox
+
+challenge_page = "<html><title>Just a moment...</title></html>"
+
+
+def fetched(response, status=200):
+    """A call's result as fetch_pages_js returns it"""
+    text = response.text if status == 200 else challenge_page
+    return {"url": response.url, "status": status, "text": text}
+
+
+def calendar_browser(titles, *evaluate_results):
+    """A Firefox stand-in whose calendar page has these titles as Cloudflare's
+    check runs, and returns these results from each fetch_pages_js call"""
+    page = MagicMock()
+    page.goto = AsyncMock()
+    page.title = AsyncMock(side_effect=titles)
+    page.wait_for_timeout = AsyncMock()
+    page.evaluate = AsyncMock(side_effect=list(evaluate_results))
+    browser = MagicMock()
+    browser.new_page = AsyncMock(return_value=page)
+    return browser, page
+
+
+def test_calendar_in_firefox():
+    calendar_spider = DetBoardOfEducationSpider()
+    with freeze_time("2026-12-02"):
+        months = list(calendar_spider._month_urls())
+    # The first two months show the same events, as neighbouring months do on
+    # the grid, and the rest are blocked
+    month_results = [fetched(calendar_response)] * 2 + [
+        fetched(HtmlResponse(url=url, body=b""), status=403) for url, _ in months[2:]
+    ]
+    event_results = [fetched(detail_response)] * 4
+    browser, page = calendar_browser(
+        # Cloudflare's check, the page reloading, then the calendar
+        ["Just a moment...", PlaywrightError("reloading"), "Calendar | DPSCD"],
+        month_results,
+        event_results,
+    )
+    with freeze_time("2026-12-02"):
+        results = asyncio.run(calendar_spider._fetch_calendar(browser))
+
+    page.goto.assert_awaited_once_with(
+        calendar_spider.calendar_url, timeout=calendar_spider.calendar_timeout_ms
+    )
+    assert page.wait_for_timeout.await_count == 2
+    month_call, event_call = page.evaluate.await_args_list
+    assert month_call.args[1]["urls"] == [url for url, _ in months]
+    assert month_call.args[1]["headers"] == {"X-Requested-With": "XMLHttpRequest"}
+    # Each board event once, though it's in two months
+    assert event_call.args[1]["urls"] == [r.url for r in detail_requests]
+    assert results == [(result, months[0][1]) for result in event_results]
+    assert calendar_spider._failed_requests == len(months) - 2
+
+
+def test_calendar_challenge_not_passed(caplog):
+    calendar_spider = DetBoardOfEducationSpider()
+    browser, page = calendar_browser(None)
+    page.title = AsyncMock(return_value="Just a moment...")
+    assert asyncio.run(calendar_spider._fetch_calendar(browser)) is None
+    assert page.wait_for_timeout.await_count == calendar_spider.challenge_wait_seconds
+    page.evaluate.assert_not_awaited()
+    assert "Cloudflare's check didn't pass in Firefox" in caplog.text
+
+
+def test_calendar_page_failure(caplog):
+    calendar_spider = DetBoardOfEducationSpider()
+    browser, page = calendar_browser(None)
+    page.goto = AsyncMock(side_effect=PlaywrightError("Timeout 30000ms exceeded"))
+    assert asyncio.run(calendar_spider._fetch_calendar(browser)) is None
+    assert "Couldn't load the calendar in Firefox" in caplog.text
+
+
+def test_calendar_fetch_failure_fails_each_call():
+    # The page closing while fetch_pages_js runs fails every call in it
+    page = MagicMock()
+    page.evaluate = AsyncMock(side_effect=PlaywrightError("Target closed"))
+    urls = [r.url for r in detail_requests]
+    results = asyncio.run(spider._fetch_pages(page, urls))
+    assert [(r["url"], r["status"]) for r in results] == [(url, 0) for url in urls]
+
+
+def test_meetings_from_firefox_calendar(caplog):
+    # BoardDocs and the calendar both read in Firefox: meetings come straight
+    # from the event details, with their agenda links, and no Scrapy requests
+    browser_spider = DetBoardOfEducationSpider()
+    calendar = [
+        (fetched(detail_response), source),
+        (fetched(location_detail_response, status=403), source),
+    ]
+    with freeze_time("2026-12-02"):
+        output = load_with_browser(browser_spider, boarddocs_results, calendar)
+    assert not any(isinstance(o, Request) for o in output)
+    assert [dict(o) for o in output] == [dict(item)]
+    assert isinstance(output[0], Meeting)
+    assert output[0]["links"][0]["href"] == f"{boarddocs_url}/goto?open&id=DV6JZY4F3A1B"
+    assert browser_spider._failed_requests == 1
+    assert browser_spider._meetings_parsed == 1
+    assert (
+        f"Request in Firefox returned 403 with {len(challenge_page)} bytes: "
+        f"{location_detail_response.url}"
+    ) in caplog.text
+
+
+# Reporting a blocked or empty run to Sentry
+
+
+def make_crawler_spider():
+    """A spider attached to a test crawler, with the spider_error signals it sends
+    (the ones scrapy_sentry_errors sends to Sentry) collected in a list"""
+    # The tests don't run a crawl, so the spider's asyncio reactor isn't installed
+    with patch.dict(
+        DetBoardOfEducationSpider.custom_settings, {"TWISTED_REACTOR": None}
+    ):
+        crawler = get_crawler(DetBoardOfEducationSpider)
+    crawler_spider = DetBoardOfEducationSpider.from_crawler(crawler)
+    errors = []
+
+    def collect(failure, response, spider):
+        errors.append(failure)
+
+    # weak=False: the signal keeps only a weak reference to collect otherwise
+    crawler.signals.connect(collect, signal=signals.spider_error, weak=False)
+    return crawler, crawler_spider, errors
+
+
+def blocked_failure(request):
+    """What Scrapy passes to the errback when Cloudflare answers 403"""
+    response = Response(url=request.url, status=403, request=request)
+    return Failure(HttpError(response, "Ignoring non-200 response"))
+
+
+def close_spider(crawler, crawler_spider, reason="finished"):
+    crawler.signals.send_catch_log(
+        signal=signals.spider_closed, spider=crawler_spider, reason=reason
+    )
+
+
+def test_requests_have_errback():
+    # A 403 skips the callback, so it's only seen through the errback
+    for request in calendar_requests + detail_requests:
+        assert request.errback == spider._handle_error
+
+
+def test_blocked_calendar_is_reported(caplog):
+    crawler, crawler_spider, errors = make_crawler_spider()
+    with freeze_time("2026-12-02"):
+        requests = list(crawler_spider._calendar_requests())
+    # Every month blocked, so no meetings are ever requested
+    for request in requests:
+        request.errback(blocked_failure(request))
+    close_spider(crawler, crawler_spider)
+
+    assert f"Request returned 403: {requests[0].url}" in caplog.text
+    assert len(errors) == 1
+    error = errors[0].value
+    assert isinstance(error, DetBoardOfEducationSourceError)
+    assert str(error) == (
+        f"det_board_of_education: {len(requests)} failed request(s); "
+        "0 meetings parsed (finish_reason=finished, meetings=0)"
+    )
+    assert any(
+        r.levelname == "ERROR" and "0 meetings parsed" in r.message
+        for r in caplog.records
+    )
+    stat = "spider_exceptions/DetBoardOfEducationSourceError"
+    assert crawler.stats.get_value(stat) == 1
+
+
+def test_blocked_firefox_calendar_is_reported():
+    # Calls blocked in Firefox are counted the same way
+    crawler, crawler_spider, errors = make_crawler_spider()
+    crawler_spider._browser_response(fetched(calendar_response, status=403))
+    close_spider(crawler, crawler_spider)
+    assert [str(e.value) for e in errors] == [
+        "det_board_of_education: 1 failed request(s); 0 meetings parsed "
+        "(finish_reason=finished, meetings=0)"
+    ]
+
+
+def test_some_blocked_requests_are_reported():
+    # Meetings were found, but a blocked month means some are missing
+    crawler, crawler_spider, errors = make_crawler_spider()
+    list(crawler_spider.parse_detail(detail_response, source=source))
+    crawler_spider._handle_error(blocked_failure(calendar_requests[0]))
+    close_spider(crawler, crawler_spider)
+    assert [str(e.value) for e in errors] == [
+        "det_board_of_education: 1 failed request(s) "
+        "(finish_reason=finished, meetings=1)"
+    ]
+
+
+def test_timed_out_request_is_reported(caplog):
+    crawler, crawler_spider, errors = make_crawler_spider()
+    failure = Failure(TimeoutError())
+    failure.request = calendar_requests[0]
+    crawler_spider._handle_error(failure)
+    close_spider(crawler, crawler_spider)
+    assert "Request failed: TimeoutError" in caplog.text
+    assert len(errors) == 1
+
+
+def test_empty_run_is_reported():
+    # Nothing failed, but nothing was found either, like the 0-byte staging feed
+    crawler, crawler_spider, errors = make_crawler_spider()
+    close_spider(crawler, crawler_spider)
+    assert [str(e.value) for e in errors] == [
+        "det_board_of_education: 0 meetings parsed "
+        "(finish_reason=finished, meetings=0)"
+    ]
+
+
+def test_successful_run_is_not_reported():
+    crawler, crawler_spider, errors = make_crawler_spider()
+    list(crawler_spider.parse_detail(detail_response, source=source))
+    close_spider(crawler, crawler_spider)
+    assert errors == []
+
+
+def test_stopped_run_without_failures_is_not_reported():
+    # A run stopped on purpose (closespider, Ctrl-C) isn't a source problem
+    crawler, crawler_spider, errors = make_crawler_spider()
+    close_spider(crawler, crawler_spider, reason="shutdown")
+    assert errors == []
