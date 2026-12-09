@@ -94,6 +94,28 @@ def test_boarddocs_meetings():
     ]
 
 
+def test_boarddocs_meetings_are_logged(caplog):
+    # Only the committee that loaded is logged as loaded; the blocked one is a
+    # warning
+    caplog.set_level("INFO")
+    DetBoardOfEducationSpider()._read_boarddocs_results(boarddocs_results)
+    loaded = [r.message for r in caplog.records if r.levelname == "INFO"]
+    assert loaded == [
+        "BoardDocs meetings for committee A4EP6J588C05: 4 loaded, latest 20261113"
+    ]
+
+
+def test_empty_boarddocs_list_is_logged(caplog):
+    caplog.set_level("INFO")
+    DetBoardOfEducationSpider()._read_boarddocs_results(
+        [{"committeeId": "ASYP7U6348D3", "status": 200, "text": "[{}]"}]
+    )
+    assert (
+        "BoardDocs meetings for committee ASYP7U6348D3: 0 loaded, latest None"
+        in caplog.text
+    )
+
+
 def test_blocked_boarddocs_call_is_reported(caplog):
     blocked_spider = DetBoardOfEducationSpider()
     blocked_spider._read_boarddocs_results(boarddocs_results[1:])

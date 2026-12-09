@@ -400,6 +400,7 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
                 )
                 continue
             # The list ends with an empty object
+            dates = []
             for meeting in meetings:
                 if (
                     isinstance(meeting, dict)
@@ -409,6 +410,15 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
                     self.boarddocs_meetings[meeting["numberdate"]].append(
                         (meeting.get("name", ""), meeting["unique"])
                     )
+                    dates.append(meeting["numberdate"])
+            # Nothing is logged otherwise when BoardDocs works, so a run's log
+            # shows whether agenda links could be found
+            self.logger.info(
+                "BoardDocs meetings for committee %s: %d loaded, latest %s",
+                result.get("committeeId"),
+                len(dates),
+                max(dates) if dates else None,
+            )
 
     def _month_urls(self):
         """Each month's calendar URL, with the calendar page it's shown on"""
