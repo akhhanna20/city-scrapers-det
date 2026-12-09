@@ -1,0 +1,53 @@
+# Temporary: runs det_board_of_education once on a GitHub runner with logging on,
+# to see why the staging crawl writes an empty feed. Uses the default (base)
+# settings, so it needs no secrets and writes nothing to Azure. Delete this file
+# and its branch afterwards; don't merge it.
+name: Debug det_board_of_education
+
+on:
+  push:
+    branches:
+      - debug-boe-runner
+  workflow_dispatch:
+
+jobs:
+  crawl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install pipenv
+          pipenv sync
+
+      - name: Install Playwright Firefox
+        run: pipenv run playwright install --with-deps firefox
+
+      # What the runner gets from the calendar on one plain request
+      - name: Probe calendar
+        run: |
+          curl -s -o probe.html -w "status %{http_code}\n" \
+            "https://www.detroitk12.org/fs/elements/87542?cal_date=2026-12-01&is_draft=false&is_load_more=true&page_id=648&parent_id=87542" || true
+          head -c 600 probe.html || true
+
+      - name: Crawl with logging
+        run: |
+          export PYTHONPATH=$(pwd)
+          pipenv run scrapy crawl det_board_of_education -O boe.json -s LOG_FILE=boe.log || true
+          grep -E "WARNING|ERROR|response_status_count|item_scraped_count|finish_reason" boe.log | head -100
+
+      - name: Upload log and output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boe-debug
+          path: |
+            boe.log
+            boe.json
+            probe.html
