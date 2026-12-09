@@ -36,6 +36,31 @@ jobs:
             "https://www.detroitk12.org/fs/elements/87542?cal_date=2026-12-01&is_draft=false&is_load_more=true&page_id=648&parent_id=87542" || true
           head -c 600 probe.html || true
 
+      # Whether the calendar page itself, which renders a month's grid, is
+      # blocked like the /fs/elements/ data URLs, with the spider's client
+      - name: Probe calendar page
+        run: |
+          pipenv run python - <<'EOF'
+          import re
+          from curl_cffi import requests
+
+          session = requests.Session(impersonate="chrome")
+          for url in [
+              "https://www.detroitk12.org/about-dpscd/calendar",
+              "https://www.detroitk12.org/about-dpscd/calendar?cal_date=2026-11-01",
+              "https://www.detroitk12.org/about-dpscd/calendar?cal_date=2027-03-01",
+              "https://www.detroitk12.org/fs/elements/87542?cal_date=2026-11-01&is_draft=false&is_load_more=true&page_id=648&parent_id=87542",
+          ]:
+              try:
+                  r = session.get(url, timeout=30)
+              except Exception as e:
+                  print("ERROR", url, e)
+                  continue
+              months = sorted(set(re.findall(r'data-occur-id="\d+_(\d{4}-\d{2})', r.text)))
+              title = re.search(r"<title>(.*?)</title>", r.text, re.S)
+              print(r.status_code, len(r.text), months, title and title.group(1).strip()[:40], url)
+          EOF
+
       - name: Crawl with logging
         run: |
           export PYTHONPATH=$(pwd)
