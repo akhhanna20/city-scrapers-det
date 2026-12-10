@@ -103,6 +103,80 @@ jobs:
           asyncio.run(main())
           EOF
 
+      # Whether BoardDocs' meeting details call is blocked on the runner however
+      # it's made, while the meetings lists load
+      - name: Probe BoardDocs meeting details in Firefox
+        run: |
+          pipenv run python - <<'EOF'
+          import asyncio
+          import re
+
+          from playwright.async_api import async_playwright
+
+          BASE = "https://go.boarddocs.com/mi/detroit/Board.nsf"
+          MEETING = "DV6JZY4F3A1B"  # Regular Board Meeting, Nov 10 2026
+          COMMITTEE = "A4EP6J588C05"  # Board of Education
+
+          POST_JS = """async ({path, body}) => {
+              const r = await fetch(path + "?open&" + Math.random(), {
+                  method: "POST",
+                  body,
+                  headers: {
+                      "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                      "X-Requested-With": "XMLHttpRequest",
+                  },
+              });
+              return {status: r.status, text: await r.text()};
+          }"""
+
+          # Exactly what the page does when a meeting is clicked
+          JQUERY_JS = """(id) => new Promise((resolve) => {
+              $.post("/" + bd.app_path + "/BD-GetMeeting?open&" + Math.random(), {id})
+                  .done((data) => resolve({status: 200, text: data}))
+                  .fail((xhr) => resolve({status: xhr.status, text: xhr.responseText || ""}));
+          })"""
+
+
+          def show(label, result):
+              text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", result["text"])).strip()
+              print(f"{label}: {result['status']} {len(result['text'])} bytes: {text[:200]}")
+
+
+          async def main():
+              async with async_playwright() as p:
+                  browser = await p.firefox.launch()
+                  page = await browser.new_page()
+                  response = await page.goto(BASE + "/Public", timeout=60000)
+                  print("Public page:", response.status if response else None)
+                  await page.wait_for_timeout(3000)
+                  calls = [
+                      ("list", "BD-GetMeetingsList", f"current_committee_id={COMMITTEE}"),
+                      ("details with committee", "BD-GetMeeting", f"id={MEETING}&current_committee_id={COMMITTEE}"),
+                      ("details, id only", "BD-GetMeeting", f"id={MEETING}"),
+                  ]
+                  for label, path, body in calls:
+                      show(label, await page.evaluate(POST_JS, {"path": path, "body": body}))
+                      await page.wait_for_timeout(2000)
+                  try:
+                      show("details with the page's jQuery", await page.evaluate(JQUERY_JS, MEETING))
+                  except Exception as e:
+                      print("details with the page's jQuery: ERROR", e)
+                  await page.wait_for_timeout(2000)
+                  # The meeting's own link, opened as a page
+                  response = await page.goto(f"{BASE}/goto?open&id={MEETING}", timeout=60000)
+                  await page.wait_for_timeout(5000)
+                  html = await page.content()
+                  name = re.search(r'class="meeting-name">([^<]*)', html)
+                  print("goto page:", response.status if response else None, len(html), "bytes,",
+                        "meeting-name", name.group(1) if name else "not found")
+                  # And the list again, in case the details calls got the IP blocked
+                  show("list again", await page.evaluate(POST_JS, {"path": "BD-GetMeetingsList", "body": f"current_committee_id={COMMITTEE}"}))
+                  await browser.close()
+
+
+          asyncio.run(main())
+          EOF
+
       - name: Crawl with logging
         run: |
           export PYTHONPATH=$(pwd)

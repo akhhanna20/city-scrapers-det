@@ -386,7 +386,17 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
                     result.get("key"),
                     result.get("status"),
                     len(text),
-                    f": {result['error']}" if result.get("error") else "",
+                    # The start of a block page says who blocked it (CloudFront,
+                    # BoardDocs)
+                    (
+                        f": {result['error']}"
+                        if result.get("error")
+                        else (
+                            f": {' '.join(self._html_lines(text))[:200]}"
+                            if text
+                            else ""
+                        )
+                    ),
                 )
                 continue
             self.boarddocs_details[result["key"]] = text
