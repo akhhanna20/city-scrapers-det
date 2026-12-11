@@ -50,12 +50,21 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
     boarddocs_url = "https://go.boarddocs.com/mi/detroit/Board.nsf"
     boarddocs_public_url = boarddocs_url + "/Public"
     # Milliseconds between BoardDocs calls. DOWNLOAD_DELAY doesn't apply, since
-    # the calls are made by the browser, not by Scrapy.
-    boarddocs_delay_ms = 1000
+    # the calls are made by the browser, not by Scrapy. CloudFront in front of
+    # BoardDocs rate-limits: from GitHub's runners it sometimes answers 403
+    # "Request blocked ... too much traffic" after about ten calls a second apart
+    # (Dec 2026), likely counting other jobs on the same IP address too.
+    boarddocs_delay_ms = 2000
+    # After a failed call, wait this long for the rate limit to lift and try the
+    # same call again, up to boarddocs_max_pauses times in each batch of calls
+    boarddocs_pause_ms = 90000
+    boarddocs_max_pauses = 3
     # fetch() has no deadline of its own, so a stalled call would hang the run
     boarddocs_timeout_ms = 30000
-    # Stop calling BoardDocs after this many failed calls in a row (blocked or
-    # down), so a blocked run ends instead of failing every call
+    # Once the pauses are used up, stop calling BoardDocs after this many failed
+    # calls in a row (blocked or down), so a blocked run ends instead of failing
+    # every call. Meetings whose details weren't loaded are still scraped from
+    # the meetings lists, without their time and place.
     boarddocs_max_failures = 3
     # Committees from BoardDocs' Board/Committee menu
     boarddocs_committee_ids = [
@@ -102,6 +111,8 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
         self.boarddocs_meetings = defaultdict(list)
         # Each BoardDocs meeting's committee, which its details call needs
         self.boarddocs_committees = {}
+        # Each BoardDocs meeting's name in the meetings list
+        self.boarddocs_names = {}
         # Each loaded BoardDocs meeting's details HTML, by meeting id
         self.boarddocs_details = {}
         # BoardDocs meetings already scraped from the calendar
@@ -118,25 +129,17 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
         return spider
 
     # Runs inside BoardDocs' public page: POSTs each call, one at a time, and
-    # returns each call's status and text for the Python side to check. The
-    # random number in each URL is the page's own cache-buster.
-    fetch_boarddocs_js = """async ({calls, delayMs, timeoutMs, maxFailures}) => {
+    # returns each call's status and text for the Python side to check, with the
+    # pauses it took. The random number in each URL is the page's own
+    # cache-buster.
+    fetch_boarddocs_js = """async ({
+        calls, delayMs, timeoutMs, maxFailures, pauseMs, maxPauses,
+    }) => {
         const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-        const results = [];
-        let failuresInRow = 0;
-        for (const {key, path, body} of calls) {
-            if (failuresInRow >= maxFailures) {
-                const error = `skipped after ${failuresInRow} failed calls in a row`;
-                results.push({key, status: 0, text: "", error});
-                continue;
-            }
-            if (results.length) {
-                await sleep(delayMs);
-            }
+        const post = async (key, path, body) => {
             const cacheBuster = String(Math.floor(1e14 + Math.random() * 9e14));
             const controller = new AbortController();
             const timer = setTimeout(() => controller.abort(), timeoutMs);
-            let result;
             try {
                 const r = await fetch(path + "?open&0." + cacheBuster, {
                     method: "POST",
@@ -147,14 +150,36 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
                     },
                     signal: controller.signal,
                 });
-                result = {key, status: r.status, text: await r.text()};
+                return {key, status: r.status, text: await r.text()};
             } catch (e) {
-                result = {key, status: 0, text: "", error: String(e)};
+                return {key, status: 0, text: "", error: String(e)};
             } finally {
                 clearTimeout(timer);
             }
-            const failed = result.status !== 200 || !result.text.trim();
-            failuresInRow = failed ? failuresInRow + 1 : 0;
+        };
+        const failed = (result) => result.status !== 200 || !result.text.trim();
+        const results = [];
+        let failuresInRow = 0;
+        let pausesLeft = maxPauses;
+        for (const {key, path, body} of calls) {
+            if (failuresInRow >= maxFailures) {
+                const error = `skipped after ${failuresInRow} failed calls in a row`;
+                results.push({key, status: 0, text: "", error, pauses: 0});
+                continue;
+            }
+            if (results.length) {
+                await sleep(delayMs);
+            }
+            let result = await post(key, path, body);
+            let pauses = 0;
+            while (failed(result) && pausesLeft > 0) {
+                pausesLeft -= 1;
+                pauses += 1;
+                await sleep(pauseMs);
+                result = await post(key, path, body);
+            }
+            result.pauses = pauses;
+            failuresInRow = failed(result) ? failuresInRow + 1 : 0;
             results.push(result);
         }
         return results;
@@ -242,7 +267,7 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
         {key, status, text}"""
         if not calls:
             return []
-        return await page.evaluate(
+        results = await page.evaluate(
             self.fetch_boarddocs_js,
             {
                 "calls": [
@@ -252,8 +277,21 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
                 "delayMs": self.boarddocs_delay_ms,
                 "timeoutMs": self.boarddocs_timeout_ms,
                 "maxFailures": self.boarddocs_max_failures,
+                "pauseMs": self.boarddocs_pause_ms,
+                "maxPauses": self.boarddocs_max_pauses,
             },
         )
+        for result in results:
+            if result.get("pauses"):
+                # Whether waiting got past CloudFront's rate limit
+                self.logger.info(
+                    "BoardDocs call for %s paused %d time(s) after failing, then "
+                    "returned %s",
+                    result.get("key"),
+                    result["pauses"],
+                    result.get("status"),
+                )
+        return results
 
     async def _fetch_calendar(self, browser):
         """The calendar page's HTML, after Cloudflare's check. None if the page
@@ -347,6 +385,7 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
                 if meeting["unique"] in self.boarddocs_committees:
                     continue
                 self.boarddocs_committees[meeting["unique"]] = committee_id
+                self.boarddocs_names[meeting["unique"]] = meeting.get("name", "")
                 self.boarddocs_meetings[meeting["numberdate"]].append(
                     (meeting.get("name", ""), meeting["unique"])
                 )
@@ -447,14 +486,15 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
 
     def parse_boarddocs(self):
         """BoardDocs meetings in the scraped months that the calendar didn't show"""
+        in_range = set(self._boarddocs_ids_in_range())
         for date in sorted(self.boarddocs_meetings):
             for _, meeting_id in self.boarddocs_meetings[date]:
-                if meeting_id in self._calendar_boarddocs_ids:
+                if (
+                    meeting_id in self._calendar_boarddocs_ids
+                    or meeting_id not in in_range
+                ):
                     continue
                 details = self._boarddocs_details(meeting_id)
-                if not details:
-                    # Outside the scraped months, or its details call failed
-                    continue
                 day = datetime.strptime(date, "%Y%m%d")
                 start_time = details["time"]
                 yield self._meeting(
@@ -511,10 +551,19 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
 
     def _boarddocs_details(self, meeting_id):
         """Title, description, time and location from a meeting's BoardDocs
-        details, or None if they weren't loaded"""
+        details. If they weren't loaded (CloudFront blocked the call), only its
+        title from the meetings list, so the meeting is still scraped. None for
+        no BoardDocs meeting."""
+        if meeting_id not in self.boarddocs_names:
+            return None
         html = self.boarddocs_details.get(meeting_id)
         if not html:
-            return None
+            return {
+                "title": self._clean(self.boarddocs_names[meeting_id]),
+                "description": "",
+                "time": None,
+                "location": self.tbd_location,
+            }
         response = HtmlResponse(
             url=self._boarddocs_goto_url(meeting_id), body=html, encoding="utf-8"
         )

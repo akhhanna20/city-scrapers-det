@@ -473,11 +473,42 @@ def test_all_boarddocs_meetings_without_calendar():
     }
 
 
-def test_boarddocs_meeting_without_details_is_skipped():
-    # Outside the scraped months, or its details call failed
+def test_boarddocs_meeting_without_details_is_kept():
+    # CloudFront blocked its details call: the meeting is still scraped from the
+    # meetings list, with its date, title and agenda, but no time or place
     with freeze_time("2026-12-02"):
         meetings = list(make_spider(boarddocs_details[:1]).parse_boarddocs())
-    assert [m["start"] for m in meetings] == [datetime(2026, 11, 10, 17, 30)]
+    assert [(m["title"], m["start"]) for m in meetings] == [
+        ("Regular Board Meeting", datetime(2026, 10, 13, 0, 0)),
+        ("Regular Board Meeting", datetime(2026, 11, 10, 17, 30)),
+        ("Special Board Meeting - Summer Levy Hearing", datetime(2026, 11, 10, 0, 0)),
+        ("Special Board Meeting - Board Retreat", datetime(2026, 11, 13, 0, 0)),
+    ]
+    levy = meetings[2]
+    assert levy["time_notes"] == "See the agenda for the time"
+    assert levy["location"] == {"name": "TBD", "address": ""}
+    assert levy["description"] == ""
+    assert levy["links"] == [
+        {"title": "Agenda", "href": f"{boarddocs_url}/goto?open&id=DZNLDL5611B1"}
+    ]
+
+
+def test_calendar_meeting_without_boarddocs_details():
+    # Times from the calendar, and the title and agenda from BoardDocs' list
+    with freeze_time("2026-12-02"):
+        meetings = list(make_spider(boarddocs_details[:1]).parse(calendar_response()))
+    assert meetings[0]["title"] == "Special Board Meeting - Summer Levy Hearing"
+    assert meetings[0]["start"] == datetime(2026, 11, 10, 17)
+    assert meetings[0]["location"] == {"name": "TBD", "address": ""}
+    assert meetings[0]["links"] == [
+        {"title": "Agenda", "href": f"{boarddocs_url}/goto?open&id=DZNLDL5611B1"}
+    ]
+
+
+def test_boarddocs_meeting_outside_scraped_months_is_skipped():
+    old_spider = make_spider()
+    with freeze_time("2029-01-01"):
+        assert list(old_spider.parse_boarddocs()) == []
 
 
 def test_tentative_status():
@@ -581,10 +612,33 @@ def test_fetch_boarddocs():
         "path": "BD-GetMeeting",
         "body": "id=DV6JXD4F2E83&current_committee_id=A4EP6J588C05",
     }
-    assert details_call.args[1]["delayMs"] == fetch_spider.boarddocs_delay_ms
+    assert details_call.args[1]["delayMs"] == 2000
+    # A blocked call waits 90 seconds and is tried again, 3 times at most
+    assert details_call.args[1]["pauseMs"] == 90000
+    assert details_call.args[1]["maxPauses"] == 3
     assert len(fetch_spider.boarddocs_details) == 4
     # The blocked committee list
     assert fetch_spider._failed_requests == 1
+
+
+def test_boarddocs_pauses_are_logged(caplog):
+    caplog.set_level("INFO")
+    page = MagicMock()
+    page.evaluate = AsyncMock(
+        return_value=[
+            {**boarddocs_details[0], "pauses": 1},
+            {**boarddocs_details[1], "pauses": 0},
+        ]
+    )
+    asyncio.run(
+        DetBoardOfEducationSpider()._call_boarddocs(
+            page, [("DV6JZY4F3A1B", "BD-GetMeeting", {"id": "DV6JZY4F3A1B"})]
+        )
+    )
+    assert [r.message for r in caplog.records] == [
+        "BoardDocs call for DV6JZY4F3A1B paused 1 time(s) after failing, then "
+        "returned 200"
+    ]
 
 
 def test_fetch_boarddocs_without_meetings_makes_no_details_call():
@@ -717,7 +771,8 @@ def test_blocked_boarddocs_is_reported(caplog):
 
 
 def test_some_failed_calls_are_reported():
-    # Meetings were found, but a failed details call means one is missing
+    # Meetings were found, but a failed details call means one is missing its
+    # time and place
     crawler, crawler_spider, errors = make_crawler_spider()
     crawler_spider._read_boarddocs_results(boarddocs_results[:1])
     crawler_spider._read_boarddocs_details(
@@ -729,7 +784,7 @@ def test_some_failed_calls_are_reported():
     close_spider(crawler, crawler_spider)
     assert [str(e.value) for e in errors] == [
         "det_board_of_education: 1 failed request(s) "
-        "(finish_reason=finished, meetings=1)"
+        "(finish_reason=finished, meetings=4)"
     ]
 
 
