@@ -1,8 +1,9 @@
-# Temporary: runs det_board_of_education once on a GitHub runner with logging on,
-# to see why the staging crawl writes an empty feed. Uses the default (base)
-# settings, so it needs no secrets and writes nothing to Azure. Delete this file
-# and its branch afterwards; don't merge it.
-name: Debug det_board_of_education
+# Temporary: checks the final det_board_of_education on a GitHub runner, where
+# the staging crawl wrote an empty feed. Lints and tests the spider as CI does,
+# crawls once with logging on, and fails if the output or log shows a problem.
+# Uses the default (base) settings, so it needs no secrets and writes nothing to
+# Azure. Delete this file and its branch afterwards; don't merge it.
+name: Check det_board_of_education
 
 on:
   push:
@@ -11,7 +12,7 @@ on:
   workflow_dispatch:
 
 jobs:
-  crawl:
+  check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,171 +25,123 @@ jobs:
       - name: Install dependencies
         run: |
           pip install pipenv
-          pipenv sync
+          pipenv sync --dev
 
+      # As in cron.yml, staging.yml and archive.yml
       - name: Install Playwright Firefox
         run: pipenv run playwright install --with-deps firefox
 
-      # What the runner gets from the calendar on one plain request
-      - name: Probe calendar
+      - name: Lint
         run: |
-          curl -s -o probe.html -w "status %{http_code}\n" \
-            "https://www.detroitk12.org/fs/elements/87542?cal_date=2026-12-01&is_draft=false&is_load_more=true&page_id=648&parent_id=87542" || true
-          head -c 600 probe.html || true
+          FILES="city_scrapers/spiders/det_board_of_education.py tests/test_det_board_of_education.py"
+          pipenv run isort --check-only $FILES
+          pipenv run black --check $FILES
+          pipenv run flake8 $FILES
 
-      # Whether the calendar page itself, which renders a month's grid, is
-      # blocked like the /fs/elements/ data URLs, with the spider's client
-      - name: Probe calendar page
+      - name: Test
         run: |
-          pipenv run python - <<'EOF'
-          import re
-          from curl_cffi import requests
+          pipenv run pytest tests/test_det_board_of_education.py -q
+          pipenv run pytest tests/test_spider_contract.py -q -k det_board_of_education
 
-          session = requests.Session(impersonate="chrome")
-          for url in [
-              "https://www.detroitk12.org/about-dpscd/calendar",
-              "https://www.detroitk12.org/about-dpscd/calendar?cal_date=2026-11-01",
-              "https://www.detroitk12.org/about-dpscd/calendar?cal_date=2027-03-01",
-              "https://www.detroitk12.org/fs/elements/87542?cal_date=2026-11-01&is_draft=false&is_load_more=true&page_id=648&parent_id=87542",
-          ]:
-              try:
-                  r = session.get(url, timeout=30)
-              except Exception as e:
-                  print("ERROR", url, e)
-                  continue
-              months = sorted(set(re.findall(r'data-occur-id="\d+_(\d{4}-\d{2})', r.text)))
-              title = re.search(r"<title>(.*?)</title>", r.text, re.S)
-              print(r.status_code, len(r.text), months, title and title.group(1).strip()[:40], url)
-          EOF
-
-      # Whether Firefox, which got the calendar page with 200 on the runner, also
-      # gets each month's page, and the board events in its grid
-      - name: Probe calendar pages in Firefox
-        run: |
-          pipenv run python - <<'EOF'
-          import asyncio
-          import re
-
-          from playwright.async_api import async_playwright
-
-          URLS = [
-              "https://www.detroitk12.org/about-dpscd/calendar",
-              "https://www.detroitk12.org/about-dpscd/calendar?cal_date=2026-11-01",
-              "https://www.detroitk12.org/about-dpscd/calendar?cal_date=2025-01-01",
-              "https://www.detroitk12.org/about-dpscd/calendar?cal_date=2027-03-01",
-          ]
-
-
-          async def main():
-              async with async_playwright() as p:
-                  browser = await p.firefox.launch()
-                  page = await browser.new_page()
-                  for url in URLS:
-                      try:
-                          response = await page.goto(url, timeout=30000)
-                          await page.wait_for_timeout(3000)
-                          html = await page.content()
-                      except Exception as e:
-                          print("ERROR", url, e)
-                          continue
-                      months = sorted(set(re.findall(r'data-occur-id="\d+_(\d{4}-\d{2})', html)))
-                      board = sorted(set(re.findall(
-                          r'class="fsCalendarTitle[^"]*" title="([^"]*(?:Board|Committee)[^"]*)"', html
-                      )))
-                      print(response.status if response else None, await page.title(), months, board, url)
-                      await page.wait_for_timeout(2000)
-                  await browser.close()
-
-
-          asyncio.run(main())
-          EOF
-
-      # Whether BoardDocs' meeting details call is blocked on the runner however
-      # it's made, while the meetings lists load
-      - name: Probe BoardDocs meeting details in Firefox
-        run: |
-          pipenv run python - <<'EOF'
-          import asyncio
-          import re
-
-          from playwright.async_api import async_playwright
-
-          BASE = "https://go.boarddocs.com/mi/detroit/Board.nsf"
-          MEETING = "DV6JZY4F3A1B"  # Regular Board Meeting, Nov 10 2026
-          COMMITTEE = "A4EP6J588C05"  # Board of Education
-
-          POST_JS = """async ({path, body}) => {
-              const r = await fetch(path + "?open&" + Math.random(), {
-                  method: "POST",
-                  body,
-                  headers: {
-                      "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-                      "X-Requested-With": "XMLHttpRequest",
-                  },
-              });
-              return {status: r.status, text: await r.text()};
-          }"""
-
-          # Exactly what the page does when a meeting is clicked
-          JQUERY_JS = """(id) => new Promise((resolve) => {
-              $.post("/" + bd.app_path + "/BD-GetMeeting?open&" + Math.random(), {id})
-                  .done((data) => resolve({status: 200, text: data}))
-                  .fail((xhr) => resolve({status: xhr.status, text: xhr.responseText || ""}));
-          })"""
-
-
-          def show(label, result):
-              text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", result["text"])).strip()
-              print(f"{label}: {result['status']} {len(result['text'])} bytes: {text[:200]}")
-
-
-          async def main():
-              async with async_playwright() as p:
-                  browser = await p.firefox.launch()
-                  page = await browser.new_page()
-                  response = await page.goto(BASE + "/Public", timeout=60000)
-                  print("Public page:", response.status if response else None)
-                  await page.wait_for_timeout(3000)
-                  calls = [
-                      ("list", "BD-GetMeetingsList", f"current_committee_id={COMMITTEE}"),
-                      ("details with committee", "BD-GetMeeting", f"id={MEETING}&current_committee_id={COMMITTEE}"),
-                      ("details, id only", "BD-GetMeeting", f"id={MEETING}"),
-                  ]
-                  for label, path, body in calls:
-                      show(label, await page.evaluate(POST_JS, {"path": path, "body": body}))
-                      await page.wait_for_timeout(2000)
-                  try:
-                      show("details with the page's jQuery", await page.evaluate(JQUERY_JS, MEETING))
-                  except Exception as e:
-                      print("details with the page's jQuery: ERROR", e)
-                  await page.wait_for_timeout(2000)
-                  # The meeting's own link, opened as a page
-                  response = await page.goto(f"{BASE}/goto?open&id={MEETING}", timeout=60000)
-                  await page.wait_for_timeout(5000)
-                  html = await page.content()
-                  name = re.search(r'class="meeting-name">([^<]*)', html)
-                  print("goto page:", response.status if response else None, len(html), "bytes,",
-                        "meeting-name", name.group(1) if name else "not found")
-                  # And the list again, in case the details calls got the IP blocked
-                  show("list again", await page.evaluate(POST_JS, {"path": "BD-GetMeetingsList", "body": f"current_committee_id={COMMITTEE}"}))
-                  await browser.close()
-
-
-          asyncio.run(main())
-          EOF
-
-      - name: Crawl with logging
+      - name: Crawl
         run: |
           export PYTHONPATH=$(pwd)
-          pipenv run scrapy crawl det_board_of_education -O boe.json -s LOG_FILE=boe.log || true
-          grep -E "Firefox opened|BoardDocs meetings for committee|WARNING|ERROR|response_status_count|item_scraped_count|finish_reason" boe.log | head -100
+          pipenv run scrapy crawl det_board_of_education -O boe.json -s LOG_FILE=boe.log
+          grep -E "Firefox opened|BoardDocs meetings for committee|\] WARNING|\] ERROR|item_scraped_count|finish_reason|elapsed_time_seconds" boe.log | head -60
+
+      # Fails the run on anything that would make the staging feed wrong
+      - name: Check output
+        run: |
+          pipenv run python - <<'EOF'
+          import json
+          import re
+          from collections import Counter
+          from datetime import datetime
+
+          MIN_MEETINGS = 50
+          problems = []
+          warnings = []
+
+          log = open("boe.log").read()
+          try:
+              meetings = json.load(open("boe.json"))
+          except (OSError, ValueError) as e:
+              meetings = []
+              problems.append(f"boe.json unreadable: {e}")
+
+          finish = re.search(r"'finish_reason': '([^']+)'", log)
+          if not finish or finish.group(1) != "finished":
+              problems.append(f"finish_reason is {finish.group(1) if finish else 'missing'}")
+          # The spider's Sentry report (blocked calls, 0 meetings) logs at ERROR
+          for line in re.findall(r".*\] ERROR: .*", log):
+              problems.append(f"error in log: {line[:300]}")
+
+          firefox = re.search(r"Firefox opened \S+: first status (\S+), title '([^']*)'", log)
+          if not firefox:
+              problems.append("the calendar page wasn't opened in Firefox")
+          elif "Just a moment" in firefox.group(2):
+              problems.append("the calendar page stayed on Cloudflare's check")
+
+          blocked = len(re.findall(r"WARNING: BoardDocs meeting \S+ returned", log))
+          if blocked:
+              problems.append(f"{blocked} BoardDocs meeting details failed")
+
+          calendar = [m for m in meetings if "detroitk12.org" in m.get("source", "")]
+          boarddocs = [m for m in meetings if "boarddocs.com" in m.get("source", "")]
+          print(f"{len(meetings)} meetings: {len(calendar)} from the calendar page, "
+                f"{len(boarddocs)} from BoardDocs")
+          if len(meetings) < MIN_MEETINGS:
+              problems.append(f"only {len(meetings)} meetings (expected {MIN_MEETINGS}+)")
+          if not calendar:
+              # A month can have no board meetings, so this alone doesn't fail
+              warnings.append("no meetings from the calendar page this month")
+
+          for field in ["id", "title", "start", "status", "source", "location"]:
+              missing = [m.get("id") for m in meetings if not m.get(field)]
+              if missing:
+                  problems.append(f"{len(missing)} meetings without {field}: {missing[:3]}")
+          for m in meetings:
+              try:
+                  datetime.fromisoformat(m["start"])
+              except (KeyError, TypeError, ValueError):
+                  problems.append(f"unparseable start {m.get('start')!r} in {m.get('id')}")
+          duplicates = [i for i, n in Counter(m.get("id") for m in meetings).items() if n > 1]
+          if duplicates:
+              problems.append(f"duplicate ids: {duplicates[:5]}")
+          same_day = Counter((m["start"][:10], m["title"]) for m in meetings if m.get("start"))
+          repeated = [k for k, n in same_day.items() if n > 1]
+          if repeated:
+              problems.append(f"same meeting twice on a day: {repeated[:5]}")
+
+          tbd = [f"{m['start'][:10]} {m['title']}" for m in meetings
+                 if m.get("location", {}).get("name") == "TBD"]
+          no_time = [f"{m['start'][:10]} {m['title']}" for m in meetings if m.get("time_notes")]
+          no_agenda = [f"{m['start'][:10]} {m['title']}" for m in meetings if not m.get("links")]
+          print(f"Location TBD: {len(tbd)} {tbd}")
+          print(f"No time: {len(no_time)} {no_time}")
+          print(f"No agenda link: {len(no_agenda)} {no_agenda}")
+          print(f"Status: {dict(Counter(m.get('status') for m in meetings))}")
+          print(f"Classification: {dict(Counter(m.get('classification') for m in meetings))}")
+
+          print("\nNewest meetings:")
+          for m in sorted(meetings, key=lambda m: m.get("start", ""))[-8:]:
+              source = "calendar" if m in calendar else "boarddocs"
+              print(f"  {m['start']}  {m['title'][:45]:45}  {m['location']['name'][:40]:40}  {source}")
+
+          for w in warnings:
+              print(f"::warning::{w}")
+          for p in problems:
+              print(f"::error::{p}")
+          if problems:
+              raise SystemExit(1)
+          print("\nAll checks passed")
+          EOF
 
       - name: Upload log and output
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: boe-debug
+          name: boe-check
           path: |
             boe.log
             boe.json
-            probe.html
