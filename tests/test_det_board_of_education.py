@@ -599,15 +599,16 @@ def test_fetch_boarddocs():
         "path": "BD-GetMeetingsList",
         "body": "current_committee_id=A4EP6J588C05",
     }
-    # Each meeting's details, oldest first, with its committee
+    # Each meeting's details, newest first, so a block partway through leaves the
+    # oldest meetings without details. With its committee.
     details = details_call.args[1]["calls"]
     assert [c["key"] for c in details] == [
-        "DV6JXD4F2E83",
-        "DV6JZY4F3A1B",
-        "DZNLDL5611B1",
-        "DZFMPF5BBE7A",
+        "DZFMPF5BBE7A",  # Nov 13
+        "DZNLDL5611B1",  # Nov 10
+        "DV6JZY4F3A1B",  # Nov 10
+        "DV6JXD4F2E83",  # Oct 13
     ]
-    assert details[0] == {
+    assert details[-1] == {
         "key": "DV6JXD4F2E83",
         "path": "BD-GetMeeting",
         "body": "id=DV6JXD4F2E83&current_committee_id=A4EP6J588C05",

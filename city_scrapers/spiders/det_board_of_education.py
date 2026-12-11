@@ -254,7 +254,10 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
                                 ],
                             },
                         )
-                        for meeting_id in self._boarddocs_ids_in_range()
+                        # Newest first: if CloudFront starts blocking partway,
+                        # the oldest meetings are the ones left without details,
+                        # not this month's and last month's
+                        for meeting_id in reversed(self._boarddocs_ids_in_range())
                     ],
                 )
             )
