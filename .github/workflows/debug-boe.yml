@@ -47,7 +47,16 @@ jobs:
         run: |
           export PYTHONPATH=$(pwd)
           pipenv run scrapy crawl det_board_of_education -O boe.json -s LOG_FILE=boe.log
-          grep -E "Firefox opened|BoardDocs meetings for committee|\] WARNING|\] ERROR|item_scraped_count|finish_reason|elapsed_time_seconds" boe.log | head -60
+          echo "--- BoardDocs meetings lists (one line per committee) ---"
+          grep "BoardDocs meetings for committee" boe.log || echo "none"
+          echo "--- Pauses after a failed BoardDocs call ---"
+          grep "paused" boe.log || echo "none"
+          echo "--- Calendar page ---"
+          grep "Firefox opened\|Couldn't\|Cloudflare's check" boe.log || echo "none"
+          echo "--- First failed BoardDocs details ($(grep -c 'BoardDocs meeting .* returned' boe.log || true) in all) ---"
+          grep "BoardDocs meeting .* returned" boe.log | head -3 || true
+          echo "--- Result ---"
+          grep -E "\] ERROR|item_scraped_count|finish_reason|elapsed_time_seconds" boe.log || true
 
       # Fails the run on anything that would make the staging feed wrong
       - name: Check output
