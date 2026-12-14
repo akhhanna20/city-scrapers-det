@@ -154,3 +154,41 @@ jobs:
           path: |
             boe.log
             boe.json
+
+  # Plain Scrapy, without Firefox or impersonation, with only a Firefox user agent:
+  # what each source answers on a runner. Its own job, so it runs on another
+  # runner and doesn't use up the check's BoardDocs calls.
+  plain-scrapy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install pipenv
+          pipenv sync --dev
+
+      - name: Request each source with plain Scrapy
+        run: |
+          export PYTHONPATH=$(pwd)
+          pipenv run scrapy runspider .github/debug/probe_plain_scrapy.py -s LOG_FILE=probe.log
+          echo "--- Calendar and BoardDocs pages, and the committee lists ---"
+          grep "PROBE calendar\|PROBE boarddocs\|PROBE list" probe.log || echo "none"
+          echo "--- First 5 and last 5 details ---"
+          grep "PROBE details" probe.log | head -5 || true
+          echo "..."
+          grep "PROBE details" probe.log | tail -5 || true
+          echo "--- Summary ---"
+          grep "PROBE SUMMARY" probe.log || echo "none"
+
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: plain-scrapy
+          path: probe.log
