@@ -1,4 +1,3 @@
-import random
 import re
 from collections import defaultdict
 from datetime import datetime
@@ -9,7 +8,7 @@ from city_scrapers_core.constants import BOARD, COMMITTEE, FORUM
 from city_scrapers_core.items import Meeting
 from city_scrapers_core.spiders import CityScrapersSpider
 from dateutil.relativedelta import relativedelta
-from scrapy import Request, signals
+from scrapy import Request
 from scrapy.spidermiddlewares.httperror import HttpError
 from w3lib.html import remove_tags, replace_entities
 
@@ -34,31 +33,21 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
     # Agendas and their attachments are posted on BoardDocs. Its meetings lists
     # are loaded before the calendar, so each calendar meeting can be matched to
     # its agenda as it's parsed.
+    # BoardDocs sits behind CloudFront, which limits requests per IP. The spider
+    # only makes one request per committee, well under the limit, so a failed
+    # list is skipped instead of retried: its meetings just have no agenda link.
     boarddocs_url = "https://go.boarddocs.com/mi/detroit/Board.nsf"
-    boarddocs_public_url = boarddocs_url + "/Public"
     # Committees from BoardDocs' Board/Committee menu that the calendar has
-    # meetings for
+    # meetings for. Oversight (BSKM5F5990B6) has had none since 2021.
     boarddocs_committee_ids = [
         "A4EP6J588C05",  # Board of Education
         "AV3P665B8A5C",  # Academic
         "DQ9NPE60E27A",  # Committee of the Whole
         "ASYP7H633D29",  # Finance
-        "BSKM5F5990B6",  # Oversight
         "ASYP7U6348D3",  # Policy
     ]
     # Title words that don't tell meetings on the same day apart
     title_stop_words = {"dpscd", "board", "committee", "meeting", "the", "of", "and"}
-
-    # BoardDocs sits behind CloudFront, which limits requests per IP and answers
-    # with 403 when the limit is hit (see colum_boe in city-scrapers-colum). On a
-    # 403 the crawl pauses for a cooldown, then retries the blocked request. The
-    # cooldown doubles each time the retry is blocked again, up to
-    # max_cooldown_seconds. After max_cooldowns blocks in a row BoardDocs is
-    # skipped, and the calendar is still scraped, without agenda links. All of
-    # these can be set with -a, e.g. -a cooldown_seconds=120.
-    cooldown_seconds = 330
-    max_cooldown_seconds = 600
-    max_cooldowns = 3
 
     # Months before and after the current one to scrape
     months_back = 12
@@ -73,16 +62,12 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
             "Gecko/20100101 Firefox/140.0"
         ),
         "DOWNLOAD_DELAY": 5,
-        # BoardDocs' API needs the session cookie from its public page
-        "COOKIES_ENABLED": True,
     }
 
     request_headers = {"X-Requested-With": "XMLHttpRequest"}
     boarddocs_headers = {
         "Content-Type": "application/x-www-form-urlencoded",
         "X-Requested-With": "XMLHttpRequest",
-        "Origin": "https://go.boarddocs.com",
-        "Referer": boarddocs_public_url,
     }
 
     def __init__(self, *args, **kwargs):
@@ -90,23 +75,9 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
         # -a arguments arrive as strings
         self.months_back = int(self.months_back)
         self.months_ahead = int(self.months_ahead)
-        self.cooldown_seconds = float(self.cooldown_seconds)
-        self.max_cooldown_seconds = float(self.max_cooldown_seconds)
-        self.max_cooldowns = int(self.max_cooldowns)
         # BoardDocs meetings by date, as {"20261110": {id: name, ...}}. Keyed by
         # id, since a meeting can be in more than one committee's list.
         self.boarddocs_meetings = defaultdict(dict)
-        self._boarddocs_given_up = False
-        self._blocks_in_a_row = 0
-        self._cooldown_call = None
-
-    @classmethod
-    def from_crawler(cls, crawler, *args, **kwargs):
-        spider = super().from_crawler(crawler, *args, **kwargs)
-        crawler.signals.connect(
-            spider._on_response_received, signal=signals.response_received
-        )
-        return spider
 
     # The calendar also has school events (holidays, fairs, games), so only events
     # naming the board or a committee are kept
@@ -120,9 +91,9 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
 
     def start_requests(self):
         """The calendar is the source of the meetings. BoardDocs' meetings lists
-        (7 quick requests) are loaded first, only to add each meeting's agenda
+        (5 quick requests) are loaded first, only to add each meeting's agenda
         link as it's parsed; the calendar requests follow once they're in."""
-        yield from self._request_boarddocs()
+        yield from self._request_boarddocs_list()
 
     def _calendar_requests(self):
         # The current month in Detroit, not on the machine running the crawl
@@ -302,34 +273,17 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
 
     # BoardDocs: agenda links only
 
-    def _request_boarddocs(self):
-        """BoardDocs' public page, which only provides the session cookie for
-        its API, then each committee's meetings list"""
-        yield Request(
-            self.boarddocs_public_url,
-            headers={
-                "Accept": (
-                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-                )
-            },
-            callback=self._request_boarddocs_list,
-            errback=self._boarddocs_public_failed,
-            dont_filter=True,
-        )
-
-    def _request_boarddocs_list(self, response=None, index=0):
+    def _request_boarddocs_list(self, index=0):
         """Request one committee's meetings list at a time, then the calendar once
-        the last list is in, or once BoardDocs is given up on"""
-        if self._boarddocs_given_up or index >= len(self.boarddocs_committee_ids):
+        the last list is in"""
+        if index >= len(self.boarddocs_committee_ids):
             self.logger.info(
                 "BoardDocs meetings loaded for %d dates", len(self.boarddocs_meetings)
             )
             yield from self._calendar_requests()
             return
-        # The random number in the URL is the public page's own cache-buster
-        cache_buster = random.randint(10**14, 10**15 - 1)
         yield Request(
-            f"{self.boarddocs_url}/BD-GetMeetingsList?open&0.{cache_buster}",
+            f"{self.boarddocs_url}/BD-GetMeetingsList?open",
             method="POST",
             body=f"current_committee_id={self.boarddocs_committee_ids[index]}",
             headers=self.boarddocs_headers,
@@ -361,23 +315,9 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
                 )
         yield from self._request_boarddocs_list(index=index + 1)
 
-    def _boarddocs_public_failed(self, failure):
-        """After a failure the lists are still requested, since the page only
-        provides the cookie. A 403 is retried after a cooldown first."""
-        retry = self._cooldown_retry(failure)
-        if retry is not None:
-            yield retry
-            return
-        self.logger.warning("BoardDocs public page failed: %r", failure.value)
-        yield from self._request_boarddocs_list()
-
     def _boarddocs_list_failed(self, failure):
-        """A 403 is retried after a cooldown. Other failures skip that committee,
-        so its meetings have no agenda link."""
-        retry = self._cooldown_retry(failure)
-        if retry is not None:
-            yield retry
-            return
+        """Skip a committee whose list failed, so its meetings have no agenda
+        link, and go on to the next"""
         index = failure.request.cb_kwargs["index"]
         self.logger.warning(
             "BoardDocs meetings for committee %s failed: %r",
@@ -385,61 +325,6 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
             failure.value,
         )
         yield from self._request_boarddocs_list(index=index + 1)
-
-    def _on_response_received(self, response, request, spider):
-        """A BoardDocs 403 pauses the crawl right away, since its errback runs
-        after Scrapy could already send the next request. A successful response
-        ends a block, so the next cooldown starts from cooldown_seconds again."""
-        if not response.url.startswith(self.boarddocs_url):
-            return
-        if response.status == 403:
-            self.crawler.engine.pause()
-        elif response.status == 200:
-            self._blocks_in_a_row = 0
-
-    def _cooldown_retry(self, failure):
-        """On a BoardDocs 403, pause the crawl for a cooldown and return a copy of
-        the blocked request to retry after it. Returns None for other failures,
-        and after max_cooldowns blocks in a row, when BoardDocs is given up on."""
-        if not (failure.check(HttpError) and failure.value.response.status == 403):
-            return None
-        if self._blocks_in_a_row >= self.max_cooldowns:
-            self.logger.warning(
-                "BoardDocs still returns 403 after %d cooldowns, scraping the "
-                "calendar without agenda links",
-                self._blocks_in_a_row,
-            )
-            self._boarddocs_given_up = True
-            self.crawler.engine.unpause()
-            return None
-        self._blocks_in_a_row += 1
-        delay = min(
-            self.cooldown_seconds * 2 ** (self._blocks_in_a_row - 1),
-            self.max_cooldown_seconds,
-        )
-        self.logger.warning(
-            "BoardDocs returned 403, pausing %ds (cooldown %d of %d) before "
-            "retrying %s",
-            delay,
-            self._blocks_in_a_row,
-            self.max_cooldowns,
-            failure.request.url,
-        )
-        self.crawler.stats.inc_value(f"{self.name}/boarddocs_cooldowns", spider=self)
-        # Imported here so that importing the spider doesn't install a reactor
-        from twisted.internet import reactor
-
-        self.crawler.engine.pause()
-        self._cooldown_call = reactor.callLater(delay, self._end_cooldown, delay)
-        return failure.request.copy()
-
-    def _end_cooldown(self, delay):
-        self.logger.info("Cooldown of %ds over, resuming", delay)
-        self.crawler.engine.unpause()
-
-    def closed(self, reason):
-        if self._cooldown_call is not None and self._cooldown_call.active():
-            self._cooldown_call.cancel()
 
     def _boarddocs_links(self, title, start):
         """Link to the meeting's BoardDocs agenda, which has its attachments.

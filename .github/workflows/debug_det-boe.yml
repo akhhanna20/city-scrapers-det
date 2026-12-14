@@ -45,7 +45,7 @@ jobs:
           echo "--- spider log (BoardDocs, calendar months, blocked requests)"
           grep -E "\[det_board_of_education\] (INFO|WARNING|ERROR)" crawl.log || true
           echo "--- stats"
-          grep -E "downloader/response_status_count|item_scraped_count|spider_exceptions|finish_reason|elapsed_time|log_count/(WARNING|ERROR)|boarddocs_cooldowns" crawl.log || true
+          grep -E "downloader/response_status_count|item_scraped_count|spider_exceptions|finish_reason|elapsed_time|log_count/(WARNING|ERROR)" crawl.log || true
           echo "--- meetings"
           python3 -c "
           import collections, json
