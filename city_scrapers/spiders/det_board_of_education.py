@@ -49,22 +49,16 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
     # "playwright install --with-deps firefox".
     boarddocs_url = "https://go.boarddocs.com/mi/detroit/Board.nsf"
     boarddocs_public_url = boarddocs_url + "/Public"
-    # Milliseconds between BoardDocs calls. DOWNLOAD_DELAY doesn't apply, since
-    # the calls are made by the browser, not by Scrapy. CloudFront in front of
-    # BoardDocs rate-limits: from GitHub's runners it sometimes answers 403
-    # "Request blocked ... too much traffic" after about ten calls a second apart
-    # (Dec 2026), likely counting other jobs on the same IP address too.
+    # CloudFront in front of BoardDocs rate-limits GitHub's runners: in most runs
+    # it answers 403 "Request blocked ... too much traffic" after 0 to 20 calls,
+    # and keeps blocking for more than 5 minutes, so waiting and retrying doesn't
+    # help (Dec 2026). Some runs aren't blocked at all. So meeting details are
+    # loaded newest first, and meetings whose details weren't loaded are still
+    # scraped from the meetings lists, without their time and place.
     boarddocs_delay_ms = 2000
-    # After a failed call, wait this long for the rate limit to lift and try the
-    # same call again, up to boarddocs_max_pauses times in each batch of calls
-    boarddocs_pause_ms = 90000
-    boarddocs_max_pauses = 3
-    # fetch() has no deadline of its own, so a stalled call would hang the run
     boarddocs_timeout_ms = 30000
-    # Once the pauses are used up, stop calling BoardDocs after this many failed
-    # calls in a row (blocked or down), so a blocked run ends instead of failing
-    # every call. Meetings whose details weren't loaded are still scraped from
-    # the meetings lists, without their time and place.
+    # Stop calling BoardDocs after this many failed calls in a row (blocked or
+    # down), so a blocked run ends instead of failing every call
     boarddocs_max_failures = 3
     # Committees from BoardDocs' Board/Committee menu
     boarddocs_committee_ids = [
@@ -129,17 +123,25 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
         return spider
 
     # Runs inside BoardDocs' public page: POSTs each call, one at a time, and
-    # returns each call's status and text for the Python side to check, with the
-    # pauses it took. The random number in each URL is the page's own
-    # cache-buster.
-    fetch_boarddocs_js = """async ({
-        calls, delayMs, timeoutMs, maxFailures, pauseMs, maxPauses,
-    }) => {
+    # returns each call's status and text for the Python side to check. The
+    # random number in each URL is the page's own cache-buster.
+    fetch_boarddocs_js = """async ({calls, delayMs, timeoutMs, maxFailures}) => {
         const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-        const post = async (key, path, body) => {
+        const results = [];
+        let failuresInRow = 0;
+        for (const {key, path, body} of calls) {
+            if (failuresInRow >= maxFailures) {
+                const error = `skipped after ${failuresInRow} failed calls in a row`;
+                results.push({key, status: 0, text: "", error});
+                continue;
+            }
+            if (results.length) {
+                await sleep(delayMs);
+            }
             const cacheBuster = String(Math.floor(1e14 + Math.random() * 9e14));
             const controller = new AbortController();
             const timer = setTimeout(() => controller.abort(), timeoutMs);
+            let result;
             try {
                 const r = await fetch(path + "?open&0." + cacheBuster, {
                     method: "POST",
@@ -150,36 +152,14 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
                     },
                     signal: controller.signal,
                 });
-                return {key, status: r.status, text: await r.text()};
+                result = {key, status: r.status, text: await r.text()};
             } catch (e) {
-                return {key, status: 0, text: "", error: String(e)};
+                result = {key, status: 0, text: "", error: String(e)};
             } finally {
                 clearTimeout(timer);
             }
-        };
-        const failed = (result) => result.status !== 200 || !result.text.trim();
-        const results = [];
-        let failuresInRow = 0;
-        let pausesLeft = maxPauses;
-        for (const {key, path, body} of calls) {
-            if (failuresInRow >= maxFailures) {
-                const error = `skipped after ${failuresInRow} failed calls in a row`;
-                results.push({key, status: 0, text: "", error, pauses: 0});
-                continue;
-            }
-            if (results.length) {
-                await sleep(delayMs);
-            }
-            let result = await post(key, path, body);
-            let pauses = 0;
-            while (failed(result) && pausesLeft > 0) {
-                pausesLeft -= 1;
-                pauses += 1;
-                await sleep(pauseMs);
-                result = await post(key, path, body);
-            }
-            result.pauses = pauses;
-            failuresInRow = failed(result) ? failuresInRow + 1 : 0;
+            const failed = result.status !== 200 || !result.text.trim();
+            failuresInRow = failed ? failuresInRow + 1 : 0;
             results.push(result);
         }
         return results;
@@ -270,7 +250,7 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
         {key, status, text}"""
         if not calls:
             return []
-        results = await page.evaluate(
+        return await page.evaluate(
             self.fetch_boarddocs_js,
             {
                 "calls": [
@@ -280,21 +260,8 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
                 "delayMs": self.boarddocs_delay_ms,
                 "timeoutMs": self.boarddocs_timeout_ms,
                 "maxFailures": self.boarddocs_max_failures,
-                "pauseMs": self.boarddocs_pause_ms,
-                "maxPauses": self.boarddocs_max_pauses,
             },
         )
-        for result in results:
-            if result.get("pauses"):
-                # Whether waiting got past CloudFront's rate limit
-                self.logger.info(
-                    "BoardDocs call for %s paused %d time(s) after failing, then "
-                    "returned %s",
-                    result.get("key"),
-                    result["pauses"],
-                    result.get("status"),
-                )
-        return results
 
     async def _fetch_calendar(self, browser):
         """The calendar page's HTML, after Cloudflare's check. None if the page
@@ -618,13 +585,21 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
                 section += self._section(lines[index + 1 :])
                 break
         else:
-            # Some meetings list the place after the time without the heading,
-            # which is only taken as a place if it has a street address
-            section = [
-                line for line in self._section(lines) if not self.time_re.search(line)
-            ]
-            if not any(self.street_re.match(line) for line in section):
+            # Some meetings list the place without the heading, in the section
+            # after the time ("5:30 p.m. / - / Renaissance High School / 6565
+            # Outer Drive West / ..."). The first section before the "How to ..."
+            # ones that has a street address is taken as the place.
+            section = next(
+                (
+                    candidate
+                    for candidate in self._sections(lines)
+                    if any(self.street_re.match(line) for line in candidate)
+                ),
+                None,
+            )
+            if section is None:
                 return self.tbd_location
+            section = [line for line in section if not self.time_re.search(line)]
 
         name_parts, address_parts = [], []
         for line in section:
@@ -673,6 +648,20 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
                 break
             section.append(line)
         return section
+
+    @staticmethod
+    def _sections(lines):
+        """The description's sections, split at its "-" lines, up to the first
+        "How to ..." heading"""
+        sections = [[]]
+        for line in lines:
+            if line.lower().startswith("how to"):
+                break
+            if line == "-":
+                sections.append([])
+            else:
+                sections[-1].append(line)
+        return [section for section in sections if section]
 
     def _on_spider_closed(self, spider, reason):
         """Report one error per run if calls failed or no meetings were found, so
