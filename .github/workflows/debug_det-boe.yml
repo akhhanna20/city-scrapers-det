@@ -3,7 +3,7 @@ name: Debug det_board_of_education
 on:
   push:
     branches:
-      - debug_det_boe
+      - debug_det-boe
   workflow_dispatch:
 
 env:
